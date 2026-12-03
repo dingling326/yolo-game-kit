@@ -13,6 +13,7 @@
                          機器人動作送 {"type": "robot", ...}
   POST /api/robot        叫機器人做事 {"action": "say", "text": "..."}
   POST /api/chat         跟機器人聊天：送 {"messages": [...], "name": "張爺爺", "page": "圖卡問答"}，回傳 {"ok": true, "reply": "...", "alert": false}
+                         小朋友版（yolo-game-kid）多送 "audience": "kid", "bot": "夥伴的名字"
   POST /api/asr          語音辨識：送 16 kHz 單聲道 WAV（?prompt=這頁可能會聽到的詞），回傳 {"ok": true, "text": "..."}
 
 攝影機、YOLO、圖卡辨識在背景執行緒跑，網頁伺服器在 asyncio 迴圈跑，用 call_soon_threadsafe 把結果交過來。
@@ -21,6 +22,7 @@ import asyncio
 import json
 import logging
 import mimetypes
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -125,6 +127,29 @@ async def no_cache(request, handler):
     resp = await handler(request)
     if not request.path.startswith(("/video", "/ws")):
         resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+# 別的網頁（例如直接用滑鼠點兩下打開的 yolo-game-kid，來源是 "null"）也可以用語音辨識和聊天。
+# 只開給這台電腦上的網頁，而且只開這三個網址（機器人不開）
+CORS_PATHS = ("/api/status", "/api/asr", "/api/chat")
+CORS_ORIGIN = re.compile(r"^(null|https?://(localhost|127\.0\.0\.1)(:\d+)?)$")
+
+
+@web.middleware
+async def cors(request, handler):
+    origin = request.headers.get("Origin", "")
+    allowed = request.path in CORS_PATHS and CORS_ORIGIN.match(origin)
+    if allowed and request.method == "OPTIONS":      # 瀏覽器先問一次「可不可以送」
+        resp = web.Response(status=204)
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Access-Control-Max-Age"] = "600"
+    else:
+        resp = await handler(request)
+    if allowed:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Vary"] = "Origin"
     return resp
 
 
@@ -276,7 +301,8 @@ async def chat_api(request):
     try:
         # 等 Claude 回答要幾秒，放到執行緒做，不卡住影像串流。對話內容不寫進紀錄
         out = await asyncio.get_running_loop().run_in_executor(
-            None, app.chat.reply, body.get("messages") or [], str(body.get("name") or ""), str(body.get("page") or ""))
+            None, app.chat.reply, body.get("messages") or [], str(body.get("name") or ""), str(body.get("page") or ""),
+            str(body.get("audience") or ""), str(body.get("bot") or ""))
     except chat.ChatUnavailable as e:
         return web.json_response({"ok": False, "error": str(e)})
     except ValueError as e:
@@ -290,7 +316,7 @@ async def chat_api(request):
 def build_app(cfg, source, detector, robot, notice=None, modules=None, card_list=None, asr_engine=None, chat_bot=None):
     """modules：其他辨識模組 {"cards": ..., "hands": ...}（沒給＝只認姿勢）；card_list：圖卡清單，沒給就讀 cards.json"""
     modules = modules or {}
-    app = web.Application(middlewares=[no_cache])
+    app = web.Application(middlewares=[cors, no_cache])
     ctx = app[CTX] = SimpleNamespace(cfg=cfg, source=source, detector=detector, robot=robot,
                                      guard=RobotGuard(robot), notice=notice, hub=None, modules=modules, asr=asr_engine,
                                      chat=chat_bot,

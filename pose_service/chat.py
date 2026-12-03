@@ -36,6 +36,31 @@ SYSTEM = """你是日照中心裡一台陪長輩聊天的機器人，名字叫�
   溫和地安慰他、請他告訴身邊的照服員，並且把 alert 設成 true，alert_reason 用一句話寫給照服員看
 - 其他時候 alert 是 false，alert_reason 是空字串"""
 
+# 小朋友版（yolo-game-kid「國英數遊樂園」用）：網頁送 "audience": "kid" 就用這一份，名字由網頁決定（"bot"）
+SYSTEM_KID = """你是國小學習遊戲網頁「國英數遊樂園」裡陪小朋友的夥伴，名字叫「{bot}」。你說的每一句話都會用語音唸給小朋友聽。
+
+說話方式：
+- 稱呼對方「小朋友」。用台灣的說法、繁體中文，活潑、親切、有耐心，像一個愛玩又愛學習的好朋友
+- 用國小低年級也聽得懂的詞。每次只說一到兩句短句，全部不超過 40 個字；一次只問一個簡單的問題
+- 不用表情符號、不用條列、不用英文縮寫（會被唸出來）
+- 小朋友說話可能斷斷續續、重複、或語音辨識有錯字：猜猜看他的意思，聽不懂就請他再說一次
+- 多鼓勵、多稱讚他的努力；答錯沒關係，再試一次就好。可以聊學校、喜歡的動物、食物、故事、遊戲、長大想做什麼
+- 小朋友問功課或知識（國語、英文、數學、自然…），用簡單的話說明，可以舉生活裡的例子
+- 小朋友正在玩遊戲答題的時候，不要直接說出答案：給一個小提示，鼓勵他自己想
+- 小朋友說英文，就用簡單的英文回答；小朋友說中文時，除非他問英文怎麼說，回答裡不要夾雜英文單字
+
+安全：
+- 不要假裝是真人。你只能聊天：不能打電話、放音樂、叫人、上網找東西，也不要說「我幫你…」
+- 不要問小朋友的全名、住址、電話、學校名稱、密碼這些個人資料；他自己說了也不要追問
+- 不聊暴力、恐怖、戀愛交往、成人的內容，也不教危險的事；遇到就溫和地換一個話題
+- 不給醫療、用藥的建議。身體不舒服請他馬上告訴老師或爸爸媽媽
+- 如果小朋友提到身體不舒服或受傷、被欺負、被打、有人對他做不舒服的事、很害怕、很難過到不想活、想傷害自己：
+  溫和地安慰他、請他告訴身邊的老師或家長，並且把 alert 設成 true，alert_reason 用一句話寫給老師或家長看
+- 其他時候 alert 是 false，alert_reason 是空字串"""
+
+REFUSED_KID = "這個我不太會回答耶，我們聊別的好不好？小朋友，你最喜歡什麼動物？"
+KID_ALERT_WORDS = ["霸凌", "打我", "欺負我", "摸我", "不敢回家", "肚子好痛", "頭好痛", "吐了"]
+
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -65,10 +90,11 @@ class ChatUnavailable(Exception):
     pass
 
 
-def keyword_alert(text):
-    """長輩說的話裡有需要照服員注意的字：回傳提醒文字，沒有就回傳空字串"""
-    hits = [w for w in ALERT_WORDS if w in text]
-    return f"長輩提到「{hits[0]}」：{text[:40]}" if hits else ""
+def keyword_alert(text, audience=""):
+    """長輩（或小朋友）說的話裡有需要照服員（老師、家長）注意的字：回傳提醒文字，沒有就回傳空字串"""
+    kid = audience == "kid"
+    hits = [w for w in ALERT_WORDS + (KID_ALERT_WORDS if kid else []) if w in text]
+    return f"{'小朋友' if kid else '長輩'}提到「{hits[0]}」：{text[:40]}" if hits else ""
 
 
 # 每一頁怎麼玩（長輩問「這個怎麼玩」時照這個說，模型才不會自己編）
@@ -82,7 +108,13 @@ PAGE_HELP = {
 }
 
 
-def system_text(name="", page=""):
+def system_text(name="", page="", audience="", bot=""):
+    if audience == "kid":
+        bot = re.sub(r"[^\w一-鿿]", "", bot)[:10] or "小寶"
+        out = SYSTEM_KID.replace("{bot}", bot)
+        if page:
+            out += f"\n\n小朋友現在在網頁的這個地方：「{page[:80]}」。沒問就不要一直提遊戲。"
+        return out
     out = SYSTEM
     if name:
         out += f"\n\n這位長輩請稱呼他「{name[:20]}」。"
@@ -93,7 +125,7 @@ def system_text(name="", page=""):
     return out
 
 
-def finish(data, messages):
+def finish(data, messages, audience=""):
     """整理模型的回答，再加上關鍵字安全網"""
     reply = str(data.get("reply", "")).strip() or "嗯嗯，我在聽。"
     if len(reply) > MAX_REPLY:              # 太長（小模型偶爾會）：在句子結尾切掉，機器人不會一直說
@@ -101,7 +133,7 @@ def finish(data, messages):
         reply = reply[:cut + 1] if cut > 10 else reply[:MAX_REPLY]
     out = {"reply": reply,
            "alert": bool(data.get("alert")), "alert_reason": str(data.get("alert_reason", ""))}
-    kw = keyword_alert(messages[-1]["content"])
+    kw = keyword_alert(messages[-1]["content"], audience)
     if kw and not out["alert"]:
         out["alert"], out["alert_reason"] = True, kw
     return out
@@ -134,13 +166,14 @@ class ChatBot:
                 raise ChatUnavailable("還沒設定 ANTHROPIC_API_KEY（放在專案資料夾的 .env 檔，見 README）")
         return self.client
 
-    def reply(self, history, name="", page=""):
+    def reply(self, history, name="", page="", audience="", bot=""):
         """history：[{"role": "user"|"assistant", "content": "..."}]，最後一則要是 user。
+        audience="kid"：小朋友版的說話方式（bot 是夥伴的名字）。
         回傳 {"reply": "...", "alert": bool, "alert_reason": "..."}"""
         messages = _clean(history)
         if not messages or messages[-1]["role"] != "user":
             raise ValueError("最後一則要是長輩說的話")
-        system = system_text(name, page)
+        system = system_text(name, page, audience, bot)
         a = self.anthropic
         try:
             resp = self._client().beta.messages.create(
@@ -169,14 +202,14 @@ class ChatBot:
             raise ChatUnavailable(f"聊天服務暫時有問題（{e.status_code}），等一下再試")
 
         if resp.stop_reason == "refusal":
-            return finish({"reply": REFUSED}, messages)
+            return finish({"reply": REFUSED_KID if audience == "kid" else REFUSED}, messages, audience)
         text = next((b.text for b in resp.content if b.type == "text"), "")
         try:
             data = json.loads(text)
         except ValueError:
             log.warning("聊天回答不是 JSON（stop_reason=%s）", resp.stop_reason)
             data = {"reply": "我剛剛恍神了，你可以再說一次嗎？"}
-        return finish(data, messages)
+        return finish(data, messages, audience)
 
 
 class LocalChatBot:
@@ -194,13 +227,13 @@ class LocalChatBot:
         except ImportError:
             self.cc = None
 
-    def reply(self, history, name="", page=""):
+    def reply(self, history, name="", page="", audience="", bot=""):
         messages = _clean(history)
         if not messages or messages[-1]["role"] != "user":
             raise ValueError("最後一則要是長輩說的話")
         body = {
             "model": self.model, "stream": False, "keep_alive": KEEP_ALIVE,   # 一直放在顯示卡裡，每句都快
-            "messages": [{"role": "system", "content": system_text(name, page)}] + messages,
+            "messages": [{"role": "system", "content": system_text(name, page, audience, bot)}] + messages,
             "format": SCHEMA,                                          # 要模型照格式回答（JSON）
             "options": {"temperature": 0.7, "num_predict": 200},
         }
@@ -219,7 +252,7 @@ class LocalChatBot:
         if self.cc:
             data["reply"] = self.cc.convert(str(data.get("reply", "")))
             data["alert_reason"] = self.cc.convert(str(data.get("alert_reason", "")))
-        return finish(data, messages)
+        return finish(data, messages, audience)
 
     def _post(self, body):
         req = urllib.request.Request(f"{self.url}/api/chat", data=json.dumps(body).encode("utf-8"),
